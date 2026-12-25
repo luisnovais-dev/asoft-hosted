@@ -225,4 +225,4 @@ Hipótese não confirmada: a liberação dos buffers (fence de release no `ahb_c
 
 Atenção: o script de sessão no aparelho (`g1-asoft_session.sh`, linha 2194) lança o helper com `ONEIOS_DISPLAY_PRESENT=ahb` fixo. Se este helper for instalado por esse script, as sessões passam a usar AHB, mesmo com o padrão do código sendo a janela. Essa linha precisa ser revista antes de qualquer instalação.
 
-Logs do teste ficaram no aparelho em `/data/local/tmp/g1-ahb-test/` e em `/data/adb/asoft-ios/g1-backup-ahb/` (backup do helper da janela). O resumo está em `progresso-asoft-s23ultra.md` no diretório pai do repositório.
+Os logs do teste estão disponíveis sob pedido.
