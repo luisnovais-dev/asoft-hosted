@@ -4,11 +4,14 @@
 #define _GNU_SOURCE
 #include "xhd.h"
 #include <android/native_window.h>
+#include <android/hardware_buffer.h>
 #include <android/native_window_jni.h>
+#include <android/surface_control.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -89,6 +92,186 @@ JNIEXPORT jintArray JNICALL Java_OneiOSDisplay_nFit(JNIEnv *env, jclass type, ji
   return array;
 }
 
+// ---- the present path without the CPU caches' maintenance (ONEIOS_DISPLAY_PRESENT=ahb; default: the window path) ----
+// The window's buffers are the CPU's cached ones: each lock and post cleans and invalidates the caches over the whole
+// buffer whatever the damage (OneOS cdb297bbf measured 85% of the helper's time on the S25). Here the frames go into
+// AHardwareBuffers of this process that the CPU only writes (CPU_WRITE_RARELY: nothing to maintain), on a child surface
+// of the layer's window (ASurfaceControl_createFromWindow), posted with ASurfaceTransaction. Each buffer gets what it
+// misses: the damage of every frame since it was last filled. Three buffers, at most two transactions in flight, a
+// buffer filled again only after the compositor's release fence. Any failure here: NULL, and the window path runs.
+#define AHB_SLOTS 3
+
+struct ahb_present {
+  ASurfaceControl *sc;
+  AHardwareBuffer *buffer[AHB_SLOTS];
+  uint32_t stride[AHB_SLOTS];          // in pixels
+  int release[AHB_SLOTS];              // the compositor's release fence for each buffer, or -1
+  struct xhd_rect stale[AHB_SLOTS];    // what each buffer misses
+  int shown, layout, inflight, wake[2];
+  pthread_mutex_t lock;
+};
+struct ahb_done { struct ahb_present *p; int replaced; };
+
+// Runs on a binder thread. p is alive while inflight > 0, so the wake byte is written before the count drops.
+static void ahb_completed(void *context, ASurfaceTransactionStats *stats)
+{
+  struct ahb_done *done = context;
+  struct ahb_present *p = done->p;
+  int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, p->sc);   // the buffer this one replaced
+  pthread_mutex_lock(&p->lock);
+  if (done->replaced >= 0) {
+    if (p->release[done->replaced] >= 0) close(p->release[done->replaced]);
+    p->release[done->replaced] = fence;
+  } else if (fence >= 0) {
+    close(fence);
+  }
+  char byte = 1;
+  if (p->wake[1] >= 0 && write(p->wake[1], &byte, 1) < 0) { }
+  p->inflight--;
+  pthread_mutex_unlock(&p->lock);
+  free(done);
+}
+
+static int ahb_inflight(struct ahb_present *p)
+{
+  pthread_mutex_lock(&p->lock);
+  int n = p->inflight;
+  pthread_mutex_unlock(&p->lock);
+  return n;
+}
+
+static void ahb_wait(struct ahb_present *p, int ms)
+{
+  struct pollfd w = { p->wake[0], POLLIN, 0 };
+  if (poll(&w, 1, ms) > 0) {
+    char sink[16];
+    while (read(p->wake[0], sink, sizeof sink) > 0) { }
+  }
+}
+
+static void ahb_close(struct ahb_present *p)
+{
+  if (p->sc) {
+    ASurfaceTransaction *t = ASurfaceTransaction_create();
+    if (t) {
+      ASurfaceTransaction_setVisibility(t, p->sc, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+      ASurfaceTransaction_reparent(t, p->sc, NULL);
+      ASurfaceTransaction_apply(t);
+      ASurfaceTransaction_delete(t);
+    }
+  }
+  // The completions refer to p: it is let go only when none is left (else kept: the process ends soon anyway).
+  for (int i = 0; i < 20 && p->wake[0] >= 0 && ahb_inflight(p) > 0; i++) ahb_wait(p, 50);
+  if (ahb_inflight(p) > 0) return;
+  for (int k = 0; k < AHB_SLOTS; k++) {
+    if (p->buffer[k]) AHardwareBuffer_release(p->buffer[k]);
+    if (p->release[k] >= 0) close(p->release[k]);
+  }
+  if (p->sc) ASurfaceControl_release(p->sc);
+  if (p->wake[0] >= 0) { close(p->wake[0]); close(p->wake[1]); }
+  pthread_mutex_destroy(&p->lock);
+  free(p);
+}
+
+// The buffers and the child surface; NULL when this phone does not give them (the window path then).
+static struct ahb_present *ahb_open(ANativeWindow *window, const struct xhd_frame *f, int format)
+{
+  if (f->format != XHD_FORMAT_BGRX || (format != FORMAT_BGRA_8888 && format != FORMAT_RGBX_8888)) return NULL;
+  struct ahb_present *p = calloc(1, sizeof *p);
+  if (!p) return NULL;
+  pthread_mutex_init(&p->lock, NULL);
+  p->shown = -1;
+  p->wake[0] = p->wake[1] = -1;
+  for (int k = 0; k < AHB_SLOTS; k++) {
+    p->release[k] = -1;
+    p->stale[k] = (struct xhd_rect){ 0, 0, f->width, f->height };
+  }
+  AHardwareBuffer_Desc d = { .width = f->width, .height = f->height, .layers = 1, .format = (uint32_t)format,
+                             .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY | AHARDWAREBUFFER_USAGE_CPU_READ_NEVER |
+                                      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY };
+  if (!AHardwareBuffer_isSupported(&d)) {
+    d.format = FORMAT_RGBX_8888;
+    if (!AHardwareBuffer_isSupported(&d)) {
+      fprintf(stderr, "oneios-display: no write-only buffers here: the window path\n");
+      ahb_close(p);
+      return NULL;
+    }
+  }
+  p->layout = (int)d.format;
+  p->sc = ASurfaceControl_createFromWindow(window, "OneiOS frame");
+  int ok = p->sc != NULL && !pipe2(p->wake, O_CLOEXEC | O_NONBLOCK);
+  if (!p->sc) fprintf(stderr, "oneios-display: no child surface of the layer's window (ASurfaceControl_createFromWindow)\n");
+  for (int k = 0; ok && k < AHB_SLOTS; k++) {
+    int failed = AHardwareBuffer_allocate(&d, &p->buffer[k]);
+    ok = !failed;
+    if (ok) {
+      AHardwareBuffer_Desc got;
+      AHardwareBuffer_describe(p->buffer[k], &got);
+      p->stride[k] = got.stride;
+    } else {
+      fprintf(stderr, "oneios-display: buffer %d of %ux%u format %u: AHardwareBuffer_allocate %d\n", k, d.width, d.height, d.format, failed);
+    }
+  }
+  if (!ok) {
+    fprintf(stderr, "oneios-display: the write-only buffers or the child surface could not be made: the window path\n");
+    ahb_close(p);
+    return NULL;
+  }
+  fprintf(stderr, "oneios-display: %d write-only buffers (format %u, CPU_WRITE_RARELY: no CPU cache to maintain) on a child surface\n",
+          AHB_SLOTS, d.format);
+  return p;
+}
+
+// One frame: damage d goes into the next buffer together with what that buffer misses, then it is posted. 0, or -1.
+static int ahb_post(struct ahb_present *p, const struct xhd_frame *f, struct xhd_rect d, int first)
+{
+  for (int k = 0; k < AHB_SLOTS; k++) xhd_rect_union(&p->stale[k], &d);
+  for (int i = 0; i < 40 && ahb_inflight(p) >= 2; i++) ahb_wait(p, 25);     // at most two in flight (a second or so)
+  const int k = (p->shown + 1) % AHB_SLOTS;
+  pthread_mutex_lock(&p->lock);
+  int fence = p->release[k];
+  p->release[k] = -1;
+  pthread_mutex_unlock(&p->lock);
+  if (fence >= 0) {
+    struct pollfd w = { fence, POLLIN, 0 };
+    poll(&w, 1, 200);
+    close(fence);
+  }
+  struct xhd_rect r = p->stale[k];
+  if (!xhd_rect_clip(&r, f->width, f->height)) return -1;
+  ARect area = { (int32_t)r.x, (int32_t)r.y, (int32_t)(r.x + r.w), (int32_t)(r.y + r.h) };
+  void *bits = NULL;
+  if (AHardwareBuffer_lock(p->buffer[k], AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY, -1, &area, &bits) || !bits) return -1;
+  xhd_copy(bits, (size_t)p->stride[k] * 4, f->pixels, f->stride, r, p->layout != FORMAT_BGRA_8888);
+  int written = -1;
+  if (AHardwareBuffer_unlock(p->buffer[k], &written)) return -1;
+  p->stale[k] = (struct xhd_rect){ 0, 0, 0, 0 };
+  ASurfaceTransaction *t = ASurfaceTransaction_create();
+  struct ahb_done *done = malloc(sizeof *done);
+  if (!t || !done) {
+    if (written >= 0) close(written);
+    free(done);
+    if (t) ASurfaceTransaction_delete(t);
+    return -1;
+  }
+  ASurfaceTransaction_setBuffer(t, p->sc, p->buffer[k], written);           // the transaction owns the fence
+  ARect damage = { (int32_t)d.x, (int32_t)d.y, (int32_t)(d.x + d.w), (int32_t)(d.y + d.h) };
+  ASurfaceTransaction_setDamageRegion(t, p->sc, &damage, 1);
+  if (first) {
+    ASurfaceTransaction_setVisibility(t, p->sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+    ASurfaceTransaction_setBufferTransparency(t, p->sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+  }
+  *done = (struct ahb_done){ p, p->shown };
+  ASurfaceTransaction_setOnComplete(t, done, ahb_completed);
+  pthread_mutex_lock(&p->lock);
+  p->inflight++;
+  pthread_mutex_unlock(&p->lock);
+  ASurfaceTransaction_apply(t);
+  ASurfaceTransaction_delete(t);
+  p->shown = k;
+  return 0;
+}
+
 // Posts frames until the socket closes (0), a signal asks to stop (1) or xnuhost says a newer helper took over (2);
 // negative on an error.
 // Pacing: the next buffer is only handed out when surfaceflinger has taken the last one, so
@@ -101,6 +284,9 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
   ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
   if (!window) { fprintf(stderr, "oneios-display: no native window for the layer\n"); return -1; }
   ANativeWindow_setBuffersGeometry(window, (int32_t)f->width, (int32_t)f->height, format);
+  // ONEIOS_DISPLAY_PRESENT=ahb: the write-only buffers (above); unset or anything else: the window path, as before.
+  const char *present = getenv("ONEIOS_DISPLAY_PRESENT");
+  struct ahb_present *ahb = present && !strcmp(present, "ahb") ? ahb_open(window, f, format) : NULL;
   struct xhd_rect pending = { 0, 0, f->width, f->height };
   unsigned long frames = 0;
   bool other_tried = false;
@@ -114,6 +300,16 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
     if (drained == XHD_DRAIN_LEAVE) { result = 2; break; }
     if (drained < 0) { result = 0; break; }
     if (!pending.w) continue;
+    if (ahb) {
+      if (ahb_post(ahb, f, pending, frames == 0)) {
+        fprintf(stderr, "oneios-display: a write-only buffer could not be posted\n");
+        result = -2;
+        break;
+      }
+      if (frames++ == 0) fprintf(stderr, "oneios-display: first frame posted (write-only buffers, %ux%u)\n", f->width, f->height);
+      pending = (struct xhd_rect){ 0, 0, 0, 0 };
+      continue;
+    }
     // The first posts fill whole buffers; after that the window copies back what the last frame
     // had and hands out the rectangle that has to be drawn (it may be larger than what was asked).
     ARect dirty = { (int32_t)pending.x, (int32_t)pending.y, (int32_t)(pending.x + pending.w), (int32_t)(pending.y + pending.h) };
@@ -148,6 +344,7 @@ JNIEXPORT jint JNICALL Java_OneiOSDisplay_nRun(JNIEnv *env, jclass type, jlong h
       fprintf(stderr, "oneios-display: first frame posted (%dx%d buffer, stride %d, format %d)\n", buffer.width, buffer.height, buffer.stride, buffer.format);
     pending = (struct xhd_rect){ 0, 0, 0, 0 };
   }
+  if (ahb) ahb_close(ahb);
   ANativeWindow_release(window);
   fprintf(stderr, "oneios-display: %s after %lu frames\n", result == 0 ? "the socket closed" : result == 1 ? "asked to stop" : result == 2 ? "a newer helper took over" : "error", frames);
   return result;

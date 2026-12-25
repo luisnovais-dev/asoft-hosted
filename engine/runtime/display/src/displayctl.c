@@ -59,7 +59,7 @@ static void box(uint32_t x, uint32_t y, uint32_t side)
 
 static int usage(void)
 {
-  fprintf(stderr, "usage: displayctl test [--seconds N] [--size WxH] [--helper PATH] [-- helper options]\n");
+  fprintf(stderr, "usage: displayctl test [--seconds N] [--size WxH] [--helper PATH] [--present ahb] [-- helper options]\n");
   return 2;
 }
 
@@ -68,6 +68,7 @@ int main(int argc, char **argv)
   if (argc < 2 || strcmp(argv[1], "test")) return usage();
   double seconds = 5;
   char helper[PATH_MAX] = "";
+  char present[16] = "";     // --present ahb: the helper's write-only buffers (jni.c); empty: the window path (default)
   int extra = argc;
   for (int i = 2; i < argc; i++) {
     if (!strcmp(argv[i], "--")) { extra = i + 1; break; }
@@ -75,6 +76,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[i], "--seconds")) seconds = atof(argv[++i]);
     else if (!strcmp(argv[i], "--size")) { if (sscanf(argv[++i], "%ux%u", &W, &H) != 2) return usage(); }
     else if (!strcmp(argv[i], "--helper")) snprintf(helper, sizeof helper, "%s", argv[++i]);
+    else if (!strcmp(argv[i], "--present") && i + 1 < argc && !strcmp(argv[i + 1], "ahb")) snprintf(present, sizeof present, "%s", argv[++i]);
     else return usage();
   }
   if (W < 16 || H < 16 || W > 8192 || H > 8192 || seconds <= 0 || seconds > 3600) return usage();
@@ -123,6 +125,7 @@ int main(int argc, char **argv)
     args[k++] = "--wait";
     args[k++] = "5";
     for (int i = extra; i < argc; i++) args[k++] = argv[i];
+    if (*present) setenv("ONEIOS_DISPLAY_PRESENT", present, 1);
     execv(helper, args);
     fprintf(stderr, "displayctl: %s: %s\n", helper, strerror(errno));
     _exit(127);
