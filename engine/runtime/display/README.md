@@ -207,3 +207,22 @@ the boot, while xnuhost went on flushing frames: the panel stayed dark until the
 To get the picture back by hand during a session (as root on the phone, the switch script's own command):
 `busybox setsid /data/local/tmp/oneios/runtime/bin/oneios-display --session /data/local/tmp/oneios/session --takeover --wait 60 >> /data/local/tmp/oneios/control/display.log 2>&1 &`
 Not run on the phone yet.
+
+## Estado no aparelho: ONEIOS_DISPLAY_PRESENT=ahb (2026-12-25, S23 Ultra SM-S918B)
+
+Este caminho está aberto e NÃO está pronto para uso padrão. O padrão continua sendo o caminho da janela.
+
+O que foi verificado:
+- Compila com o NDK 28.2.13676358 (`make`, `-Wall -Wextra -Werror`, alvo `aarch64-linux-android30`).
+- Com o xnuhost real, o helper AHB usa os 4 buffers de escrita única ("own buffers: 4, xnuhost writes the frames into them") e apresenta o primeiro frame do buffer 0. Não cai no caminho da janela.
+- Com o displayctl (que não aceita buffers R,G,B,A), o AHB não é usado: o child surface falha e o helper cai para a janela. Isso é esperado, não é regressão.
+
+O que deu errado (A/B no mesmo engine, mesmas condições, uma execução cada):
+- Caminho da janela: o SpringBoard subiu ("SpringBoard runs"), a apresentação ficou em ~900 por 10 s.
+- Caminho AHB: o guest avançou (backboardd e SpringBoard ativos), mas a marca "SpringBoard runs" não apareceu e a apresentação caiu para 1 a 5 por 10 s. A tela ficou presa na maçã enquanto o guest continuava rodando.
+
+Hipótese não confirmada: a liberação dos buffers (fence de release no `ahb_completed`) não chega ao xnuhost no ritmo que o guest espera, ou o helper deixa de dar buffers livres. Próximo passo sugerido: instrumentar o `ahb_post`/`ahb_completed` (contagem de buffers livres, fences pendentes, tempo de espera em `ahb_wait`) e repetir o A/B com a mesma rotina.
+
+Atenção: o script de sessão no aparelho (`g1-asoft_session.sh`, linha 2194) lança o helper com `ONEIOS_DISPLAY_PRESENT=ahb` fixo. Se este helper for instalado por esse script, as sessões passam a usar AHB, mesmo com o padrão do código sendo a janela. Essa linha precisa ser revista antes de qualquer instalação.
+
+Logs do teste ficaram no aparelho em `/data/local/tmp/g1-ahb-test/` e em `/data/adb/asoft-ios/g1-backup-ahb/` (backup do helper da janela). O resumo está em `progresso-asoft-s23ultra.md` no diretório pai do repositório.
