@@ -106,6 +106,9 @@ typedef struct {
                             // side of a hand-off before they sleep in a futex; -1 = unset (the defaults in task.c)
   int   cpu_pin;            // main.c: a vCPU and the iOS thread it runs share one host CPU of the vCPU's mask: 1, 0, -1 = unset (1);
                             // 2 = also with no CPU plan (a bench run): vCPU i on host CPU i
+  int   cpu_pin_core_ctl;   // cpu-pin-core-ctl=0|1: 0 = under Qualcomm core_ctl's isolation a vCPU takes its plan's whole mask, not its
+                            // 1:1 CPU (the 1:1 pin is refused with EINVAL on the CPUs core_ctl has offlined); 1 = 1:1 pins (today's);
+                            // -1 = unset (1, as before this key). Upstream OneiOS 38af425c3; the galaxy-s23 row sets 0 there
   int   map_defer;          // task.c: task_map orders ride on the next release of one of the task's threads: 1, 0, -1 = unset (1)
   int   map_join;           // task.c: the deferred queue joins a map or unmap to the entry before it where one host call does both
                             // (stub_abi.h xs_queue_join); map-defer=1 only: 1, 0, -1 = unset (0, until a phone run has compared them)

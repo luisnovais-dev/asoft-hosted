@@ -1836,6 +1836,16 @@ static void test_config(const char *dir)
   xh_config_defaults(&c);
   CHECK(xh_config_args(&c, 10, argv2) == 0 && xh_config_finish(&c) == 0);
   CHECK(!strcmp(c.boot_args, "-v debug=0x8") && c.ncpu == 6 && c.ram_bytes == 6ull << 30 && !strcmp(c.display, "none") && !c.input && c.ndisk == 3);
+  // cpu-pin-core-ctl: the image set's value where the command line has none; unset means 1:1 pins, as before the key
+  CHECK(c.cpu_pin_core_ctl == 1);
+  f = fopen(path, "w");
+  fputs("boot-args=-v debug=0x8\ncpu-pin-core-ctl=0\n", f);
+  fclose(f);
+  xh_config_defaults(&c);
+  CHECK(xh_config_args(&c, 10, argv2) == 0 && xh_config_finish(&c) == 0 && c.cpu_pin_core_ctl == 0);
+  xh_config_defaults(&c);
+  CHECK(xh_config_args(&c, 10, argv2) == 0 && xh_config_set(&c, "cpu-pin-core-ctl", "1") == 0 && xh_config_finish(&c) == 0 && c.cpu_pin_core_ctl == 1);
+  CHECK(xh_config_set(&c, "cpu-pin-core-ctl", "off") == -1);
   // the runtime's own xnuhost.conf: boot-args-add after the boot arguments, wherever they came from
   {
     char runtime[256], rconf[300];
@@ -2245,6 +2255,10 @@ static void test_perf(void)
   CHECK(xh_config_set(&c, "thermal-cap-dwell-ms", "600001") == -1 && xh_config_set(&c, "thermal-cap-dwell-ms", "x") == -1 && c.thermal_cap_dwell_ms == 600000);
   CHECK(xh_config_set(&c, "cpu-pin", "0") == 0 && c.cpu_pin == 0 && xh_config_set(&c, "cpu-pin", "2") == 0 && c.cpu_pin == 2);
   CHECK(xh_config_set(&c, "cpu-pin", "3") == -1);
+  // cpu-pin-core-ctl: unset in the defaults (1 once the config is finished: 1:1 pins, as before the key), a flag
+  CHECK(c.cpu_pin_core_ctl == -1 && xh_config_set(&c, "cpu-pin-core-ctl", "0") == 0 && c.cpu_pin_core_ctl == 0);
+  CHECK(xh_config_set(&c, "cpu-pin-core-ctl", "1") == 0 && c.cpu_pin_core_ctl == 1);
+  CHECK(xh_config_set(&c, "cpu-pin-core-ctl", "2") == -1 && xh_config_set(&c, "cpu-pin-core-ctl", "x") == -1 && c.cpu_pin_core_ctl == 1);
   // frame-line: off in the defaults, a flag
   CHECK(!c.frame_line && xh_config_set(&c, "frame-line", "1") == 0 && c.frame_line && xh_config_set(&c, "frame-line", "0") == 0 && !c.frame_line);
   CHECK(xh_config_set(&c, "frame-line", "2") == -1 && xh_config_set(&c, "frame-line", "x") == -1 && !c.frame_line);

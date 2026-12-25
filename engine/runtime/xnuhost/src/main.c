@@ -290,6 +290,7 @@ static uint64_t place_mask(unsigned vcpu)
 {
   uint64_t mask = __atomic_load_n(&cpu_plan.v[vcpu].affinity, __ATOMIC_ACQUIRE);     // the thermal step may narrow it
   if (!config.cpu_pin || !mask) return mask;
+  if (!config.cpu_pin_core_ctl) return mask;                // cpu-pin-core-ctl=0: no 1:1 pin, the plan's whole mask
   return br_cpu_pin_mask(&cpu_plan, &cpu_plan_base, vcpu);
 }
 // The thermal step's ceiling on what a thread may ask of its cores (uclamp.max, percent of their capacity). Sticky: once a
@@ -521,6 +522,8 @@ static int boot(void)
       }
       LOGI("cpu: %u E + %u P vCPUs on the host's %u E + %u P cores%s", cpu_plan.n_e, cpu_plan.n_p, host.n_e, host.n_p,
            config.cpu_pin ? "; each vCPU and the iOS thread it runs on one core (cpu-pin=1)" : " (cpu-pin=0: a vCPU on any core of its kind)");
+      if (config.cpu_pin && !config.cpu_pin_core_ctl)
+        LOGI("cpu: cpu-pin-core-ctl=0: no 1:1 pin; each vCPU takes its plan's whole mask (core_ctl refuses the 1:1 pins)");
       if (config.cpu_pin)
         for (unsigned i = 0; i < config.ncpu; i++) LOGI("cpu%u: host CPU mask 0x%llx", i, (unsigned long long)place_mask(i));
     } else LOGI("cpu: no host topology under /sys: vCPUs are not placed");

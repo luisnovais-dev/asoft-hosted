@@ -42,7 +42,7 @@ void xh_config_defaults(xh_config *c)
   c->touch_boost = -1;
   c->timebase_hz = -1;
   c->setway_skip = -1;
-  c->perf_log = c->spin_host = c->spin_task = c->map_defer = c->map_join = c->cpu_pin = -1;
+  c->perf_log = c->spin_host = c->spin_task = c->map_defer = c->map_join = c->cpu_pin = c->cpu_pin_core_ctl = -1;
   c->vcpu_uclamp = -1;
   c->thermal_cap_dwell_ms = -1;
   c->map_trim = -1;
@@ -208,6 +208,7 @@ int xh_config_set(xh_config *c, const char *key, const char *value)
   else if (!strcmp(key, "spin-host")) { ok = number(value, 0, 1000, &c->spin_host); }
   else if (!strcmp(key, "spin-task")) { ok = number(value, 0, 1000, &c->spin_task); }
   else if (!strcmp(key, "cpu-pin")) { if (!strcmp(value, "2")) c->cpu_pin = 2; else { bool on; if (flag(value, &on)) return -1; c->cpu_pin = on; } }
+  else if (!strcmp(key, "cpu-pin-core-ctl")) { bool on; if (flag(value, &on)) return -1; c->cpu_pin_core_ctl = on; }
   else if (!strcmp(key, "map-defer")) { bool on; if (flag(value, &on)) return -1; c->map_defer = on; }
   else if (!strcmp(key, "thermal-cap-dwell-ms")) { ok = number(value, 0, 600000, &c->thermal_cap_dwell_ms); }
   else if (!strcmp(key, "map-trim")) { ok = number(value, 0, 86400, &c->map_trim); }
@@ -431,6 +432,7 @@ int xh_config_finish(xh_config *c)
   if (c->map_defer < 0) c->map_defer = from_image.map_defer;
   if (c->map_join < 0) c->map_join = from_image.map_join;
   if (c->cpu_pin < 0) c->cpu_pin = from_image.cpu_pin < 0 ? 1 : from_image.cpu_pin;
+  if (c->cpu_pin_core_ctl < 0) c->cpu_pin_core_ctl = from_image.cpu_pin_core_ctl < 0 ? 1 : from_image.cpu_pin_core_ctl;
   if (c->map_defer < 0) c->map_defer = 1;
   if (c->map_join < 0) c->map_join = 0;
   // map-trim: 60 s unless the command line or the image set says otherwise (iOS 27 on the S25 Ultra, rooted, 2026-12-09:
