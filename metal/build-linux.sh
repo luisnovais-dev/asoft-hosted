@@ -6,11 +6,16 @@
 # the target stays arm64e-apple-ios27.0 (env.sh default, IOS_TARGET is not set);
 # linking goes against the guest's stubs in out/ios27-tbd.
 #
-# Usage: userland/metal/build-linux.sh [--turnip-patches DIR] [stage|turnip|plugin|finish|addon|all]
+# Usage: userland/metal/build-linux.sh [--turnip-patches DIR] [--frontend-patches DIR] [stage|turnip|plugin|finish|addon|all]
 #   default step is "all" (stage, turnip, plugin, finish; finish also runs addon).
 #   --turnip-patches DIR: DIR holds a file "series" (one patch file name per line,
 #   apply order, "#" comments and blank lines ignored). The patches are added to the
 #   staged Mesa tree right after the stage step.
+#   --frontend-patches DIR: same series format, but the patches are applied with
+#   patch -p1 to the staged NativeBridgeMetalFrontend.mm (path in env FRONTEND_MM),
+#   right after the stage step. Off by default. It is a separate step from the
+#   Turnip series on purpose: those patches are for Mesa (git apply in .cache/mesa-work),
+#   while these target an Objective-C++ source of AdrenoMetal, which is not in Mesa.
 # Environment overrides: IOS_SDK, IOS_LD, IOS_CLANG, METAL_VENV, JOBS (max 6),
 #   METAL_WORK, METAL_OUT, METAL_DISK (default /mnt/d), METAL_MIN_FREE_GB (default 5).
 # Optional folder userland/metal/linux-include: headers the macOS SDK lacks for an
@@ -24,7 +29,7 @@ BUILD="$ROOT/userland/metal/build.sh"
 say() { echo "metal-linux: $*"; }
 die() { echo "metal-linux: $*" >&2; exit 1; }
 usage() {
-  echo "metal-linux: usage: userland/metal/build-linux.sh [--turnip-patches DIR] [stage|turnip|plugin|finish|addon|all]" >&2
+  echo "metal-linux: usage: userland/metal/build-linux.sh [--turnip-patches DIR] [--frontend-patches DIR] [stage|turnip|plugin|finish|addon|all]" >&2
   echo "metal-linux: default step is all; see the header of this script for details" >&2
   exit 2
 }
@@ -32,11 +37,17 @@ usage() {
 # ---- arguments ----
 STEP=""
 PATCH_DIR=""
+FRONTEND_PATCH_DIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --turnip-patches)
       [ $# -ge 2 ] || usage
       PATCH_DIR="$2"
+      shift 2
+      ;;
+    --frontend-patches)
+      [ $# -ge 2 ] || usage
+      FRONTEND_PATCH_DIR="$2"
       shift 2
       ;;
     stage|turnip|plugin|finish|addon|all)
@@ -159,6 +170,27 @@ PY
   done
 }
 
+# ---- extra frontend patches (NativeBridgeMetalFrontend.mm, not Mesa) ----
+# Applies every patch named in DIR/series to FILE, in order, with patch -p1.
+# Fails at the first patch that does not apply; nothing is skipped silently.
+apply_frontend_patches() {
+  local dir=$1 file=$2 series="$1/series" line name
+  [ -d "$dir" ] || die "frontend patches folder not found: $dir"
+  [ -f "$series" ] || die "no series file in $dir"
+  [ -f "$file" ] || die "frontend file not found: $file (run the stage step first)"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    case "$line" in ''|'#'*) continue ;; esac
+    name=$line
+    [ -f "$dir/$name" ] || die "series names a missing file: $dir/$name"
+    patch -p1 --forward --batch -s "$file" < "$dir/$name" \
+      || die "frontend patch $name did not apply to $file"
+    say "frontend patch $name: applied"
+  done < "$series"
+}
+
 # ---- record ----
 record() {
   local f="$OUT/NativeAdrenoMetal.linux-build.txt" sdkver n
@@ -193,7 +225,14 @@ record() {
 # ---- steps ----
 [ -n "$PATCH_DIR" ] && read_series
 
-do_stage()  { "$BUILD" stage; extras; }
+do_stage()  {
+  "$BUILD" stage
+  extras
+  if [ -n "$FRONTEND_PATCH_DIR" ]; then
+    [ -n "${FRONTEND_MM:-}" ] || die "--frontend-patches needs env FRONTEND_MM (path of the staged NativeBridgeMetalFrontend.mm)"
+    apply_frontend_patches "$FRONTEND_PATCH_DIR" "$FRONTEND_MM"
+  fi
+}
 do_turnip() { room; "$BUILD" turnip; }
 do_plugin() { room; "$BUILD" plugin; }
 do_finish() { "$BUILD" finish; record; }
