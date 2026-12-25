@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// OneiOSHostedDisk: every disk xnuhost serves to the hosted kernel (runtime/xnuhost/src/virtio_blk.c: virtio-blk
+// OneiOSHostedDisk: every disk xnuhost serves to the hosted kernel (runtime/xnuhost/src/virtio_blk.rs: virtio-blk
 // on a virtio-mmio window), as one IOBlockStorageDevice class. The read-only images of the set (os.img,
 // systemos.img, app.img), the Data seed (a tar on a raw disk) and the writable Data store.
 //
@@ -8,14 +8,12 @@
 // the register sequence and the polled split queue are its own. What differs:
 //   - The registers are reached through xnuhost's mmio_read/mmio_write host calls (oneios_hosted_mmio_*,
 //     osfmk/arm64/hosted/hosted_blk.c), not through a mapping: a mapped device page of a hosted kernel is a
-//     fault per access. xnuhost serves a queue inside the notify call, so a request is done when it returns.
+//     fault per access. xnuhost serves a queue inside the notify call, so a request is done when it returns;
+//     except a flush, when the host offers featureLateFlush (fix-widget-kill-loop, 2026-11-15): its own thread runs
+//     the fdatasync(2) and completes the request later, and transfer() waits for it asleep (IOSleep), not on the vCPU.
 //   - Writes and flush, for a disk the device does not offer as read-only.
-//   - Unmap, for a writable disk whose device offers VIRTIO_BLK_F_DISCARD (xnuhost's Data store): the storage stack
-//     sees the "Unmap" feature, the file system's freed extents arrive in doUnmap and go to the device as discard
-//     ranges, and xnuhost gives their blocks back to the host (a hole in data.img). Boot argument
-//     asoft-disk-unmap=0 leaves the feature untaken, as before this existed.
 //   - Verified root: xnuhost checks every chunk of a read-only image against the image set's hash lists before
-//     the guest sees it (runtime/xnuhost/src/imageset.c) and says so in the disk's device tree node
+//     the guest sees it (runtime/xnuhost/src/imageset.rs) and says so in the disk's device tree node
 //     ("oneios,verified" = the SHA-256 of the hash list). That property is this disk's policy: no signed block
 //     hashes are checked a second time here. xnuhost holds the kernel's memory, so it is the root of trust.
 //   - Which disk is which comes from the node too: "oneios,role" (os, systemos, app, data, seed) and
@@ -24,10 +22,8 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBSD.h>
+#include <IOKit/IOService.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
-#include <IOKit/storage/IOStorage.h>
-#include <libkern/c++/OSBoolean.h>
-#include <pexpert/pexpert.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSIterator.h>
@@ -54,8 +50,7 @@ int oneios_hosted_disk_zero(const char *role, uint64_t bytes);
 volatile uint32_t oneios_hosted_disks = 0;
 volatile uint32_t oneios_hosted_disk_failures = 0;
 volatile uint64_t oneios_hosted_disk_requests = 0;
-volatile uint64_t oneios_hosted_disk_unmaps = 0;            // discard requests the device took
-volatile uint64_t oneios_hosted_disk_unmapped_sectors = 0;
+void oneios_disk_report(uint32_t every);       // gpu/OneiOSAdreno.cpp's report thread, every oneios-gpu-report s
 }
 
 // VirtIO 1.2 MMIO, modern split queue. All numbers here are protocol offsets.
@@ -63,17 +58,16 @@ namespace {
 constexpr unsigned queueSize = 8;
 constexpr unsigned transferSize = 1U << 20;
 constexpr unsigned maxDisks = 16;
-enum : uint32_t { opRead = 0, opWrite = 1, opFlush = 4, opDiscard = 11 };
-enum : uint32_t { featureReadOnly = 1U << 5, featureFlush = 1U << 9, featureDiscard = 1U << 13 };
-// The device's configuration space (VirtIO 1.2, 5.2.4), from register 0x100.
-enum : unsigned { configMaxDiscardSectors = 0x100 + 36, configMaxDiscardRanges = 0x100 + 40 };
-constexpr uint32_t maxRangesPerRequest = 64;
+enum : uint32_t { opRead = 0, opWrite = 1, opFlush = 4 };
+// featureLateFlush: OneiOS's own (the top device bit, unused by virtio-blk): the host serves a flush on a thread of its
+// own and completes it later, and this driver waits for it asleep. Without it xnuhost ran fdatasync(2) of the Data store
+// inside the notify call, so the vCPU was the host's until the phone's file system had written everything out.
+enum : uint32_t { featureReadOnly = 1U << 5, featureFlush = 1U << 9, featureLateFlush = 1U << 23 };
+constexpr unsigned lateFlushWaitMs = 60000;    // a flush that takes longer resets the disk (fails the request)
 struct Descriptor { uint64_t address; uint32_t length; uint16_t flags; uint16_t next; };
 struct Request { uint32_t operation; uint32_t reserved; uint64_t sector; };
 struct Used { uint32_t id; uint32_t length; };
-struct DiscardRange { uint64_t sector; uint32_t sectors; uint32_t flags; };
-static_assert(sizeof(Descriptor) == 16 && sizeof(Request) == 16 && sizeof(Used) == 8 && sizeof(DiscardRange) == 16,
-              "VirtIO wire layout");
+static_assert(sizeof(Descriptor) == 16 && sizeof(Request) == 16 && sizeof(Used) == 8, "VirtIO wire layout");
 inline void dmaBarrier() { __asm__ volatile("dmb osh" ::: "memory"); }
 const char apfsVolumeContent[] = "41504653-0000-11AA-AA11-00306543ECAC";
 }
@@ -92,9 +86,7 @@ class OneiOSHostedDisk : public IOBlockStorageDevice {
   bool online = false;
   bool writable = false;
   bool flushes = false;
-  bool unmaps = false;               // the device takes discards and the boot arguments do not turn them off
-  uint32_t discardMaxSectors = 0;    // the longest range the device takes
-  uint32_t discardMaxRanges = 0;     // ranges in one request (the device's limit, at most maxRangesPerRequest)
+  bool lateFlush = false;            // featureLateFlush accepted
   bool verified = false;
   uint8_t verifiedDigest[32] = {};
   char role[16] = {};
@@ -111,6 +103,13 @@ class OneiOSHostedDisk : public IOBlockStorageDevice {
   bool configureQueue();
   void identity(IOService *provider);
   IOReturn transfer(uint32_t operation, uint64_t sector, uint32_t bytes);
+  // For oneios_disk_report (a lasting line, after YumikoHayamato/OneiOS 0432e7df), counted under the gate in ticks: the
+  // requests (and how many timed out) and their bytes, the device's wait for them and its longest, the flushes and their
+  // wait, the callers' wait for the gate and its longest. `told`: what the last line printed, `toldAt` when.
+  struct Work { uint64_t requests, timeouts, bytes, wait, waitMax, flushes, flushWait, gate, gateMax; } work = {}, told = {};
+  uint64_t toldAt = 0;
+  void lockGate();
+  void tally(uint32_t operation, uint32_t bytes, uint64_t asked, bool answered);
 public:
   static OneiOSHostedDisk *disks[maxDisks];
   static OneiOSHostedDisk *withRole(const char *wanted);
@@ -122,6 +121,7 @@ public:
   const char *diskSeedSHA256() const { return seedSHA256; }
   uint64_t diskBytes() const { return contentBytes ? contentBytes : capacity * 512; }
   IOReturn zero(uint64_t bytes);
+  void report(uint32_t every);
 
   IOService *probe(IOService *, SInt32 *) override;
   bool start(IOService *) override;
@@ -144,7 +144,6 @@ public:
   IOReturn reportWriteProtection(bool *value) override { *value = !writable; return kIOReturnSuccess; }
   IOReturn doSynchronizeCache() override;
   IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
-  IOReturn doUnmap(IOBlockStorageDeviceExtent *, UInt32, IOStorageUnmapOptions) override;
   IOReturn getWriteCacheState(bool *value) override { *value = writable && flushes; return kIOReturnSuccess; }
   IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
   IOReturn doAsyncReadWrite(IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
@@ -161,7 +160,7 @@ static bool compatibleWith(IOService *provider, const char *name)
 
 IOService *OneiOSHostedDisk::probe(IOService *provider, SInt32 *score)
 {
-  // The read-only disks and the Data store, as runtime/loader/src/machine.c names them.
+  // The read-only disks and the Data store, as runtime/loader/src/machine.rs names them.
   if (!compatibleWith(provider, "virtio,mmio") && !compatibleWith(provider, "droidvm,data-store")) return nullptr;
   return IOBlockStorageDevice::probe(provider, score);
 }
@@ -186,12 +185,9 @@ bool OneiOSHostedDisk::configureQueue()
   if (!(highFeatures & 1)) return false;                    // VIRTIO_F_VERSION_1
   writable = !(lowFeatures & featureReadOnly);
   flushes = (lowFeatures & featureFlush) != 0;
-  // Discards are taken only for a disk that can be written, and not when the boot arguments say asoft-disk-unmap=0.
-  uint32_t wanted = 1;
-  PE_parse_boot_argn("asoft-disk-unmap", &wanted, sizeof(wanted));
-  const bool discards = writable && wanted && (lowFeatures & featureDiscard);
+  lateFlush = flushes && (lowFeatures & featureLateFlush) != 0;
   write32(0x24, 0);
-  write32(0x20, lowFeatures & (featureReadOnly | featureFlush | (discards ? featureDiscard : 0)));
+  write32(0x20, lowFeatures & (featureReadOnly | featureFlush | featureLateFlush));
   write32(0x24, 1);
   write32(0x20, 1);
   write32(0x70, 11);
@@ -228,25 +224,16 @@ bool OneiOSHostedDisk::configureQueue()
     }
   }
   if (!stable || !capacity || capacity > UINT64_MAX / 512) return false;
-  if (discards) {
-    discardMaxSectors = read32(configMaxDiscardSectors);
-    discardMaxRanges = read32(configMaxDiscardRanges);
-    if (discardMaxRanges > maxRangesPerRequest) discardMaxRanges = maxRangesPerRequest;
-    unmaps = discardMaxSectors && discardMaxRanges;
-  }
   write32(0x70, 15);
   online = (read32(0x70) & 15) == 15;
   return online;
 }
 
-// One request: header, the transfer buffer (not for a flush), status. Called with the gate held. A discard's
-// buffer holds its ranges (bytes of DiscardRange, which the caller checked) and its header names no sector.
+// One request: header, the transfer buffer (not for a flush), status. Called with the gate held.
 IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_t bytes)
 {
   if (!online) return kIOReturnNotReady;
-  if (operation == opDiscard) {
-    if (!unmaps || sector || !bytes || bytes > transferSize || bytes % sizeof(DiscardRange)) return kIOReturnBadArgument;
-  } else if (operation != opFlush && (!bytes || bytes > transferSize || (bytes & 511) || sector >= capacity ||
+  if (operation != opFlush && (!bytes || bytes > transferSize || (bytes & 511) || sector >= capacity ||
       bytes / 512 > capacity - sector)) return kIOReturnBadArgument;
   auto *queue = static_cast<unsigned char *>(queueMemory->getBytesNoCopy());
   auto *descriptors = reinterpret_cast<Descriptor *>(queue);
@@ -268,19 +255,27 @@ IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_
   ++availableIndex;
   available[1] = availableIndex;
   dmaBarrier();
+  const uint64_t asked = mach_absolute_time();   // the notify too: xnuhost serves the queue inside it
   write32(0x50, 0);
   auto *used = reinterpret_cast<volatile uint16_t *>(queue + 256);
+  // A late flush (featureLateFlush) is answered by the host's flush thread: the caller sleeps between looks, so its
+  // vCPU runs other threads (or idles) while the phone writes the Data store out. Everything else is answered inside
+  // the notify; the short spin is for a device model that answers a little later.
+  const bool late = operation == opFlush && lateFlush;
   uint64_t deadline;
-  clock_interval_to_deadline(5000, kMillisecondScale, &deadline);
-  while (used[1] == usedIndex) {             // a device model that answers later than its notify
+  clock_interval_to_deadline(late ? lateFlushWaitMs : 5000, kMillisecondScale, &deadline);
+  while (used[1] == usedIndex) {
     if (mach_absolute_time() >= deadline) {
+      tally(operation, bytes, asked, false);
       reset();
       __atomic_fetch_add(&oneios_hosted_disk_failures, 1, __ATOMIC_RELAXED);
       return kIOReturnTimeout;
     }
     dmaBarrier();
-    IODelay(10);
+    if (late) IOSleep(1);
+    else IODelay(10);
   }
+  tally(operation, bytes, asked, true);
   dmaBarrier();
   auto *element = reinterpret_cast<volatile Used *>(queue + 260) + usedIndex % queueSize;
   bool valid = used[1] == static_cast<uint16_t>(usedIndex + 1) && element->id == 0 && *status == 0 &&
@@ -295,6 +290,61 @@ IOReturn OneiOSHostedDisk::transfer(uint32_t operation, uint64_t sector, uint32_
   }
   __atomic_fetch_add(&oneios_hosted_disk_requests, 1, __ATOMIC_RELAXED);
   return kIOReturnSuccess;
+}
+
+// The gate, with the time its caller waited for it counted (the requests of other callers before this one).
+void OneiOSHostedDisk::lockGate()
+{
+  const uint64_t start = mach_absolute_time();
+  IOLockLock(gate);
+  const uint64_t waited = mach_absolute_time() - start;
+  work.gate += waited;
+  if (waited > work.gateMax) work.gateMax = waited;
+}
+
+// A request's end, answered or timed out: the device's part of it. Called with the gate held.
+void OneiOSHostedDisk::tally(uint32_t operation, uint32_t bytes, uint64_t asked, bool answered)
+{
+  const uint64_t waited = mach_absolute_time() - asked;
+  work.requests++;
+  work.wait += waited;
+  if (waited > work.waitMax) work.waitMax = waited;
+  if (!answered) work.timeouts++;
+  else if (operation == opFlush) { work.flushes++; work.flushWait += waited; }
+  else work.bytes += bytes;
+}
+
+// One line for a disk that had requests since its last line:
+//   oneios-disk: 10 s: data +412 requests (0 timed out) 9216 KiB, device 61 ms (max 4210 us), flushes 3 (38 ms),
+//   gate 12 ms (max 3900 us)
+// "device" is the requests' own time (the host's read, write or flush), "gate" the callers' wait for each other. The gate
+// is only tried: a disk whose gate is held (a late flush that sleeps up to a minute) prints at the next report, whose
+// seconds are then the time since its last line, so the report thread never waits for a disk.
+void OneiOSHostedDisk::report(uint32_t every)
+{
+  if (!gate || !IOLockTryLock(gate)) return;
+  const Work now = work, was = told;
+  const uint64_t at = mach_absolute_time(), since = toldAt;
+  told = work;
+  toldAt = at;
+  work.waitMax = work.gateMax = 0;
+  IOLockUnlock(gate);
+  if (now.requests == was.requests) return;
+  const auto us = [](uint64_t ticks) { uint64_t ns = 0; absolutetime_to_nanoseconds(ticks, &ns); return ns / 1000; };
+  const uint64_t seconds = since ? (us(at - since) + 500000) / 1000000 : every;
+  IOLog("oneios-disk: %llu s: %s +%llu requests (%llu timed out) %llu KiB, device %llu ms (max %llu us), flushes %llu (%llu ms), "
+        "gate %llu ms (max %llu us)\n", seconds, role[0] ? role : "?", now.requests - was.requests, now.timeouts - was.timeouts,
+        (now.bytes - was.bytes) >> 10, us(now.wait - was.wait) / 1000, us(now.waitMax), now.flushes - was.flushes,
+        us(now.flushWait - was.flushWait) / 1000, us(now.gate - was.gate) / 1000, us(now.gateMax));
+}
+
+extern "C" void oneios_disk_report(uint32_t every)
+{
+  const uint32_t n = __atomic_load_n(&oneios_hosted_disks, __ATOMIC_RELAXED);
+  for (uint32_t i = 0; i < n && i < maxDisks; i++) {
+    OneiOSHostedDisk *disk = __atomic_load_n(&OneiOSHostedDisk::disks[i], __ATOMIC_ACQUIRE);
+    if (disk) disk->report(every);
+  }
 }
 
 static void stringProperty(IOService *provider, const char *key, char *out, size_t size)
@@ -324,6 +374,28 @@ void OneiOSHostedDisk::identity(IOService *provider)
   setProperty("oneios,verified", verified);
 }
 
+// Wait until IOResources has finished matching "IOBSD" (including com_apple_filesystems_apfs::start) before
+// publishing any disk. Without this, AppleAPFSContainer::start can hold apfs_global_mtx while waiting for
+// IOBSD matching, deadlocking with com_apple_filesystems_apfs::start on IOResources's IOConfigThread.
+// Uses IOResourceMatched (same idiom as IOKitBSDInit.cpp), which IOResources sets only after probeCandidates()
+// finishes matching IOBSD (unlike IOResourceMatch, which matches as soon as publishResource sets the property).
+static void waitForIOBSDMatched()
+{
+  static volatile uint32_t matched = 0;
+  if (__atomic_load_n(&matched, __ATOMIC_ACQUIRE)) return;
+  if (!gIOResourcesKey || !gIOResourceMatchedKey || !gIOBSDKey) return;
+  OSDictionary *matching = IOService::serviceMatching(gIOResourcesKey);
+  if (!matching) return;
+  matching->setObject(gIOResourceMatchedKey, gIOBSDKey);
+  if (IOService *resources = IOService::waitForMatchingService(matching, 30ULL * kSecondScale)) {
+    OSSafeReleaseNULL(resources);
+    __atomic_store_n(&matched, 1, __ATOMIC_RELEASE);
+  } else {
+    printf("OneiOSHostedDisk: timed out waiting for IOBSD matching\n");
+  }
+  matching->release();
+}
+
 bool OneiOSHostedDisk::start(IOService *provider)
 {
   if (!IOBlockStorageDevice::start(provider)) return false;
@@ -341,22 +413,11 @@ bool OneiOSHostedDisk::start(IOService *provider)
     printf("OneiOSHostedDisk: %s (%s): the first sector cannot be read (%x)\n", provider->getName(), role, first);
     return false;
   }
-  if (unmaps) {
-    // What the storage stack reads to tell a file system that freed extents are worth sending (DKIOCGETFEATURES).
-    OSDictionary *features = OSDictionary::withCapacity(1);
-    if (features) {
-      features->setObject(kIOStorageFeatureUnmap, kOSBooleanTrue);
-      setProperty(kIOStorageFeaturesKey, features);
-      features->release();
-    } else {
-      unmaps = false;
-    }
-  }
   unsigned slot = __atomic_fetch_add(&oneios_hosted_disks, 1, __ATOMIC_RELAXED);
   if (slot < maxDisks) disks[slot] = this;
-  printf("OneiOSHostedDisk: %s: %llu MiB, role %s%s%s%s\n", provider->getName(), capacity >> 11, role[0] ? role : "none",
-         writable ? ", writable" : ", read-only", verified ? ", verified by xnuhost" : "",
-         unmaps ? ", unmap (freed extents go back to the host)" : "");
+  printf("OneiOSHostedDisk: %s: %llu MiB, role %s%s%s\n", provider->getName(), capacity >> 11, role[0] ? role : "none",
+         writable ? ", writable" : ", read-only", verified ? ", verified by xnuhost" : "");
+  waitForIOBSDMatched();
   registerService();
   return true;
 }
@@ -371,7 +432,7 @@ IOReturn OneiOSHostedDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
   if (!reading && !writable) return kIOReturnNotWritable;
   uint64_t actual = 0;
   IOReturn result = kIOReturnNotReady;
-  IOLockLock(gate);
+  lockGate();
   while (online && actual < count * 512) {
     uint32_t bytes = static_cast<uint32_t>(count * 512 - actual > transferSize ? transferSize : count * 512 - actual);
     if (!reading && buffer->readBytes(actual, transferMemory->getBytesNoCopy(), bytes) != bytes) {
@@ -395,56 +456,9 @@ IOReturn OneiOSHostedDisk::doSynchronizeCache()
 {
   if (!online) return kIOReturnNotReady;
   if (!writable || !flushes) return kIOReturnSuccess;
-  IOLockLock(gate);
+  lockGate();
   IOReturn result = transfer(opFlush, 0, 0);
   IOLockUnlock(gate);
-  return result;
-}
-
-// Freed extents, from the storage stack (blocks of 512 bytes, as reportBlockSize says). Every extent is checked
-// before the first range is sent; an extent longer than the device's limit is cut, and the ranges go out in requests
-// of at most discardMaxRanges. The device gives back the whole 4096-byte blocks inside a range and leaves the rest,
-// so nothing outside an extent can change. An option (none is defined for this device) is refused.
-IOReturn OneiOSHostedDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions options)
-{
-  if (!online) return kIOReturnNotReady;
-  if (!unmaps || options) return kIOReturnUnsupported;
-  if (!extentsCount) return kIOReturnSuccess;
-  if (!extents) return kIOReturnBadArgument;
-  for (UInt32 i = 0; i < extentsCount; ++i) {
-    if (extents[i].blockStart >= capacity || extents[i].blockCount > capacity - extents[i].blockStart) return kIOReturnBadArgument;
-  }
-  IOReturn result = kIOReturnSuccess;
-  uint64_t sectors = 0, requests = 0;
-  IOLockLock(gate);
-  auto *ranges = static_cast<DiscardRange *>(transferMemory->getBytesNoCopy());
-  uint32_t filled = 0;
-  for (UInt32 i = 0; i < extentsCount && !result; ++i) {
-    uint64_t block = extents[i].blockStart, count = extents[i].blockCount;
-    while (count && !result) {
-      uint32_t part = count > discardMaxSectors ? discardMaxSectors : static_cast<uint32_t>(count);
-      ranges[filled++] = {block, part, 0};
-      block += part;
-      count -= part;
-      sectors += part;
-      if (filled == discardMaxRanges) {
-        result = transfer(opDiscard, 0, filled * static_cast<uint32_t>(sizeof(DiscardRange)));
-        filled = 0;
-        ++requests;
-      }
-    }
-  }
-  if (!result && filled) {
-    result = transfer(opDiscard, 0, filled * static_cast<uint32_t>(sizeof(DiscardRange)));
-    ++requests;
-  }
-  IOLockUnlock(gate);
-  if (!result && requests) {
-    if (!__atomic_fetch_add(&oneios_hosted_disk_unmaps, requests, __ATOMIC_RELAXED)) {
-      printf("OneiOSHostedDisk: %s: the first unmap (%u extents, %llu MiB)\n", role[0] ? role : "none", extentsCount, sectors >> 11);
-    }
-    __atomic_fetch_add(&oneios_hosted_disk_unmapped_sectors, sectors, __ATOMIC_RELAXED);
-  }
   return result;
 }
 
@@ -456,7 +470,7 @@ IOReturn OneiOSHostedDisk::zero(uint64_t bytes)
   if (bytes > capacity * 512) bytes = capacity * 512;
   bytes &= ~UINT64_C(511);
   IOReturn result = kIOReturnSuccess;
-  IOLockLock(gate);
+  lockGate();
   bzero(transferMemory->getBytesNoCopy(), transferSize);
   for (uint64_t at = 0; at < bytes && !result;) {
     uint32_t part = static_cast<uint32_t>(bytes - at > transferSize ? transferSize : bytes - at);
